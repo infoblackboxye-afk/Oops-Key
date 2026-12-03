@@ -1,0 +1,165 @@
+name: Build Oops key APK
+
+on:
+  push:
+    branches: [ "**" ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Oops key APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Prepare Android Project & Dependencies
+        id: prepare
+        run: |
+          set -e
+          echo "=== 1. Checking workspace files ==="
+          ls -la
+
+          # Any zip uploaded to the repo root is unpacked automatically (oldest to newest by version/name)
+          for zip in $(ls -v *.zip 2>/dev/null); do
+            if [ -f "$zip" ]; then
+              echo "Extracting uploaded archive: $zip"
+              unzip -o "$zip"
+            fi
+          done
+
+          # Locate the Android project folder
+          if [ -f "settings.gradle.kts" ] || [ -f "settings.gradle" ]; then
+            PROJECT_DIR="."
+          elif [ -f "android/settings.gradle.kts" ] || [ -f "android/settings.gradle" ]; then
+            PROJECT_DIR="android"
+          else
+            FOUND=$(find . -maxdepth 3 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) 2>/dev/null | head -n 1)
+            if [ -n "$FOUND" ]; then
+              PROJECT_DIR=$(dirname "$FOUND")
+            else
+              PROJECT_DIR="."
+            fi
+          fi
+
+          echo "Target project directory: $PROJECT_DIR"
+          echo "project_dir=$PROJECT_DIR" >> $GITHUB_OUTPUT
+          cd "$PROJECT_DIR"
+
+          # Remove files from older versions that are no longer used (keeps the APK small)
+          rm -f app/src/main/res/raw/onyx_intro.mp4 \
+                app/src/main/res/raw/onyx_theme.mp3 \
+                app/src/main/assets/default_mountain_bg.jpg \
+                app/src/main/res/drawable/theme_cyberpunk.xml \
+                app/src/main/res/drawable/theme_aurora.xml \
+                app/src/main/res/drawable/theme_cosmos.xml \
+                app/src/main/res/drawable/theme_sunset.xml \
+                app/src/main/res/drawable/theme_obsidian.xml \
+                app/src/main/res/drawable/theme_neon_matrix.xml \
+                app/src/main/res/drawable/ic_onyx_logo.xml \
+                app/src/main/java/com/onyx/keyboard/ui/IntroView.kt
+          rmdir app/src/main/res/raw 2>/dev/null || true
+
+          VERSION=$(grep -m1 'versionName' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "App version: $VERSION"
+
+          mkdir -p gradle/wrapper
+          if [ ! -f "gradle/wrapper/gradle-wrapper.jar" ] || [ ! -s "gradle/wrapper/gradle-wrapper.jar" ]; then
+            echo "Downloading official gradle-wrapper.jar..."
+            curl -sSL "https://raw.githubusercontent.com/gradle/gradle/v8.5.0/gradle/wrapper/gradle-wrapper.jar" -o gradle/wrapper/gradle-wrapper.jar
+          fi
+          if [ ! -f "gradlew" ]; then
+            echo "Downloading official gradlew script..."
+            curl -sSL "https://raw.githubusercontent.com/gradle/gradle/v8.5.0/gradlew" -o gradlew
+          fi
+          chmod +x gradlew
+
+          if [ ! -f "gradle/wrapper/gradle-wrapper.properties" ]; then
+            echo "Creating gradle-wrapper.properties..."
+            printf '%s\n' \
+              'distributionBase=GRADLE_USER_HOME' \
+              'distributionPath=wrapper/dists' \
+              'distributionUrl=https\://services.gradle.org/distributions/gradle-8.5-bin.zip' \
+              'networkTimeout=10000' \
+              'validateDistributionUrl=true' \
+              'zipStoreBase=GRADLE_USER_HOME' \
+              'zipStorePath=wrapper/dists' > gradle/wrapper/gradle-wrapper.properties
+          fi
+
+          echo "sdk.dir=${ANDROID_HOME:-/usr/local/lib/android/sdk}" > local.properties
+
+      - name: Build small release APK
+        id: release
+        working-directory: ${{ steps.prepare.outputs.project_dir }}
+        continue-on-error: true
+        run: |
+          set -e
+          echo "=== 2. Compiling Release APK (shrunk) ==="
+          ./gradlew clean assembleRelease --no-daemon --stacktrace
+
+      - name: Build debug APK (backup)
+        working-directory: ${{ steps.prepare.outputs.project_dir }}
+        run: |
+          set -e
+          echo "=== 3. Compiling Debug APK (backup) ==="
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Export APK Files
+        id: export-apk
+        run: |
+          set -e
+          VERSION="${{ steps.prepare.outputs.version }}"
+          mkdir -p "$GITHUB_WORKSPACE/output_apk"
+          REL=$(find . -path "*outputs/apk/release*" -name "*.apk" -type f | head -n 1)
+          DBG=$(find . -path "*outputs/apk/debug*" -name "*.apk" -type f | head -n 1)
+          if [ -n "$REL" ]; then
+            cp "$REL" "$GITHUB_WORKSPACE/output_apk/Oops-key-v$VERSION.apk"
+          else
+            echo "Release build failed: only the debug APK is available."
+          fi
+          if [ -n "$DBG" ]; then
+            cp "$DBG" "$GITHUB_WORKSPACE/output_apk/Oops-key-v$VERSION-debug.apk"
+          fi
+          if [ -z "$(ls -A $GITHUB_WORKSPACE/output_apk)" ]; then
+            echo "Error: No APK file found after build!"
+            exit 1
+          fi
+          ls -lh "$GITHUB_WORKSPACE/output_apk"
+
+      - name: Upload APK as Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Oops-key-v${{ steps.prepare.outputs.version }}-APK
+          path: output_apk/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Create GitHub Release (Direct Download)
+        uses: softprops/action-gh-release@v2
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
+        with:
+          files: output_apk/*.apk
+          tag_name: v${{ steps.prepare.outputs.version }}-build-${{ github.run_number }}
+          name: "Oops key v${{ steps.prepare.outputs.version }} (Build ${{ github.run_number }})"
+          body: |
+            ### Oops key v${{ steps.prepare.outputs.version }}
+            Download **`Oops-key-v${{ steps.prepare.outputs.version }}.apk`** (small release build) to install on your phone.
+            If it does not open, use the `-debug.apk` file instead.
+        continue-on-error: true
+
+      - name: Summary
+        run: |
+          echo "### Build finished" >> $GITHUB_STEP_SUMMARY
+          echo "APK files are in Artifacts (and Releases)." >> $GITHUB_STEP_SUMMARY
